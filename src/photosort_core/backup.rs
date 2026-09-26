@@ -1,7 +1,8 @@
 use crate::photosort_core::error::{PhotosortError, Result};
 use crate::photosort_core::import::{Library, DB_DATE_FORMAT};
 use rusqlite::params;
-use std::path::Path;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use time::OffsetDateTime;
 
@@ -32,7 +33,11 @@ pub fn backup(lib: &mut Library, target_dir: &Path, dry_run: bool) -> Result<Bac
 
     let source = lib.root().to_path_buf();
 
-    // Validate target directory
+    validate_backup_target(&source, target_dir)?;
+    if !dry_run && !confirm_foreign_target(target_dir)? {
+        return Err(PhotosortError::Cancelled);
+    }
+
     if !target_dir.exists() {
         std::fs::create_dir_all(target_dir)?;
         println!("Created backup directory: {}", target_dir.display());
@@ -130,6 +135,78 @@ pub fn backup(lib: &mut Library, target_dir: &Path, dry_run: bool) -> Result<Bac
         bytes_transferred,
         backup_id,
     })
+}
+
+/// Reject backup targets that overlap the library. rsync runs with `--delete`, so a target
+/// inside the library would delete everything outside it, and a target containing the library
+/// would delete its own siblings.
+fn validate_backup_target(source: &Path, target: &Path) -> Result<()> {
+    let source = resolve_path(source);
+    let target = resolve_path(target);
+
+    if target == source {
+        return Err(PhotosortError::Rsync(
+            "backup target is the library itself".to_string(),
+        ));
+    }
+    if target.starts_with(&source) {
+        return Err(PhotosortError::Rsync(format!(
+            "backup target {} is inside the library {}; rsync --delete would destroy the library",
+            target.display(),
+            source.display()
+        )));
+    }
+    if source.starts_with(&target) {
+        return Err(PhotosortError::Rsync(format!(
+            "backup target {} contains the library {}; rsync --delete would destroy its other contents",
+            target.display(),
+            source.display()
+        )));
+    }
+
+    Ok(())
+}
+
+/// Ask before backing up into a non-empty directory that is not an earlier backup, since
+/// rsync `--delete` removes everything in it that is not in the library. Return whether to proceed.
+fn confirm_foreign_target(target: &Path) -> Result<bool> {
+    let Ok(mut entries) = std::fs::read_dir(target) else {
+        return Ok(true);
+    };
+    if entries.next().is_none() || target.join("library.db").exists() {
+        return Ok(true);
+    }
+
+    println!(
+        "{} is not empty and is not an earlier photosort backup.",
+        target.display()
+    );
+    println!("Backup deletes every file in it that is not in the library.");
+    print!("Continue and delete its current contents? [y/N]: ");
+    io::stdout().flush()?;
+
+    let mut input = String::new();
+    io::stdin().read_line(&mut input)?;
+    Ok(input.trim().eq_ignore_ascii_case("y"))
+}
+
+/// Resolve `path` to an absolute, symlink-free path, even if its tail does not exist yet.
+fn resolve_path(path: &Path) -> PathBuf {
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut existing = abs.as_path();
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        match (existing.parent(), existing.file_name()) {
+            (Some(parent), Some(name)) => {
+                tail.push(name.to_os_string());
+                existing = parent;
+            }
+            _ => return abs,
+        }
+    }
+    let mut resolved = existing.canonicalize().unwrap_or_else(|_| existing.to_path_buf());
+    resolved.extend(tail.iter().rev());
+    resolved
 }
 
 /// Parse rsync stats output to extract file count and bytes transferred.
@@ -232,6 +309,17 @@ Total transferred file size: 500,000 bytes
         let (files, bytes) = parse_rsync_stats(output);
         assert_eq!(files, 25);
         assert_eq!(bytes, 500_000);
+    }
+
+    #[test]
+    fn test_validate_backup_target() {
+        let root = Path::new("/photos");
+        assert!(validate_backup_target(root, Path::new("/photos")).is_err());
+        assert!(validate_backup_target(root, Path::new("/photos/backup")).is_err());
+        assert!(validate_backup_target(root, Path::new("/")).is_err());
+        assert!(validate_backup_target(root, Path::new("/backups/photos")).is_ok());
+        // a sibling with a shared name prefix is not a parent
+        assert!(validate_backup_target(root, Path::new("/photos-backup")).is_ok());
     }
 
     #[test]

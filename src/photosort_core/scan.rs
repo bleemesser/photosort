@@ -1,6 +1,9 @@
 use crate::photosort_core::database::Database;
 use crate::photosort_core::error::Result;
-use crate::photosort_core::import::{hash_file, register_inplace_file, Library, DB_DATE_FORMAT};
+use crate::photosort_core::import::{
+    hash_file, hash_matches, is_partial, register_inplace_file, ExiftoolGuard, Library,
+    DB_DATE_FORMAT,
+};
 use crate::photosort_core::media::detect_media_type;
 use rusqlite::params;
 use std::collections::HashSet;
@@ -131,7 +134,7 @@ fn find_modified_media(db: &Database, root: &Path) -> Result<Vec<ModifiedMedia>>
             println!("  verified {}", total);
         }
         if let Ok(new_hash) = hash_file(&path) {
-            if new_hash != old_hash {
+            if !hash_matches(&old_hash, &new_hash) {
                 let file_size = std::fs::metadata(&path).map(|m| m.len() as i64).unwrap_or(0);
                 modified.push(ModifiedMedia {
                     id,
@@ -312,8 +315,8 @@ fn find_new_files(db: &Database, root: &Path) -> Result<Vec<PathBuf>> {
                 continue;
             }
 
-            // Skip if already known
-            if known_paths.contains(path) {
+            // Skip if already known or an unfinished copy
+            if known_paths.contains(path) || is_partial(path) {
                 continue;
             }
 
@@ -390,15 +393,30 @@ fn handle_modified_media(lib: &mut Library, modified: &[ModifiedMedia]) -> Resul
     }
 
     let conn = lib.database_mut().connection();
-    let tx = conn.transaction()?;
+    let mut tx = conn.transaction()?;
+    let mut updated = 0usize;
     for m in modified {
-        tx.execute(
+        // a savepoint per row so a hash already owned by another record only skips this one
+        let sp = tx.savepoint()?;
+        match sp.execute(
             "UPDATE media SET hash = ?1, file_size = ?2 WHERE id = ?3",
             params![m.new_hash, m.file_size, m.id],
-        )?;
+        ) {
+            Ok(_) => {
+                sp.commit()?;
+                updated += 1;
+            }
+            Err(e) => {
+                log::warn!("Failed to update {}/{}: {}", m.relpath, m.filename, e);
+                println!(
+                    "  [!] skipped {}/{}: its new content matches another library record",
+                    m.relpath, m.filename
+                );
+            }
+        }
     }
     tx.commit()?;
-    println!("Updated {} media records.", modified.len());
+    println!("Updated {} media records.", updated);
     Ok(())
 }
 
@@ -499,15 +517,17 @@ fn handle_modified_sidecars(lib: &mut Library, modified: &[ModifiedSidecar]) -> 
     io::stdin().read_line(&mut input)?;
 
     if input.trim().to_lowercase() != "n" {
-        let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
-        let now_str = now.format(DB_DATE_FORMAT).unwrap();
-
         let conn = lib.database_mut().connection();
         let tx = conn.transaction()?;
         for f in modified {
+            // file mtime in UTC, the same source and offset import uses
+            let modified_at = std::fs::metadata(&f.path)
+                .and_then(|m| m.modified())
+                .map(OffsetDateTime::from)
+                .unwrap_or_else(|_| OffsetDateTime::now_utc());
             tx.execute(
                 "UPDATE sidecars SET hash = ?1, modified_at = ?2 WHERE id = ?3",
-                params![f.new_hash, now_str, f.id],
+                params![f.new_hash, modified_at.format(DB_DATE_FORMAT).unwrap(), f.id],
             )?;
         }
         tx.commit()?;
@@ -528,24 +548,41 @@ fn handle_new_files(lib: &mut Library, new_files: &[PathBuf]) -> Result<()> {
     let imported_at_str = now.format(DB_DATE_FORMAT).unwrap();
 
     let conn = lib.database_mut().connection();
-    let tx = conn.transaction()?;
+    let mut tx = conn.transaction()?;
+    let exiftools = ExiftoolGuard;
 
     let mut media_added = 0u64;
     let mut sidecars_added = 0u64;
+    let mut failed = 0usize;
     for (i, path) in new_files.iter().enumerate() {
-        let (m, s) = register_inplace_file(&tx, &root, path, &imported_at_str)?;
-        media_added += m;
-        sidecars_added += s;
+        // one savepoint per file so an unreadable file only rolls back itself
+        let sp = tx.savepoint()?;
+        match register_inplace_file(&sp, &root, path, &imported_at_str) {
+            Ok((m, s)) => {
+                sp.commit()?;
+                media_added += m;
+                sidecars_added += s;
+            }
+            Err(e) => {
+                failed += 1;
+                log::warn!("Failed to register {}: {}", path.display(), e);
+                println!("  [!] skipped {}: {}", path.display(), e);
+            }
+        }
         if (i + 1) % 100 == 0 || i + 1 == new_files.len() {
             println!("  hashed {}/{}", i + 1, new_files.len());
         }
     }
+    drop(exiftools);
 
     tx.commit()?;
     println!(
         "Self-heal complete: registered {} media and {} sidecars into the database.",
         media_added, sidecars_added
     );
+    if failed > 0 {
+        println!("{} file(s) could not be registered (see warnings above).", failed);
+    }
     Ok(())
 }
 

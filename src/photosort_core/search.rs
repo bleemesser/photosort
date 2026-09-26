@@ -35,19 +35,21 @@ pub struct SearchResult {
 }
 
 impl SearchQuery {
-    /// Parse a date filter string like "2024-01-01" or "2024-01-01..2024-12-31"
+    /// Parse a date filter string like "2024-01-01" or "2024-01-01..2024-12-31".
+    /// Bounds are normalized to the database date format (`YYYY:MM:DD`).
     pub fn parse_date_filter(date_str: &str) -> (Option<String>, Option<String>) {
         if date_str.contains("..") {
             let parts: Vec<&str> = date_str.split("..").collect();
             if parts.len() == 2 {
                 return (
-                    Some(parts[0].to_string()),
-                    Some(parts[1].to_string()),
+                    normalize_date_bound(parts[0]),
+                    normalize_date_bound(parts[1]),
                 );
             }
         }
         // Single date - search for that exact day
-        (Some(date_str.to_string()), Some(date_str.to_string()))
+        let day = normalize_date_bound(date_str);
+        (day.clone(), day)
     }
 
     /// Parse a size filter string like ">10MB", "<1MB", or "5MB..50MB"
@@ -77,6 +79,13 @@ impl SearchQuery {
         let size = parse_size_value(size_str);
         (size, size)
     }
+}
+
+/// Normalize a user-supplied date to the `YYYY:MM:DD` form used in the database,
+/// accepting either dashes or colons as separators. Return `None` for an empty bound.
+fn normalize_date_bound(s: &str) -> Option<String> {
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.replace('-', ":"))
 }
 
 /// Parse a size value like "10MB" or "1GB" into bytes.
@@ -130,14 +139,15 @@ pub fn search(lib: &Library, query: &SearchQuery) -> Result<Vec<SearchResult>> {
         }
     }
 
-    // Date filter - search by date prefix in created_at
+    // Date filter - compare only the YYYY:MM:DD prefix of created_at so that the
+    // time and offset parts of the stored timestamp cannot skew the bounds
     if let Some(ref start) = query.date_start {
-        sql.push_str(" AND m.created_at >= ?");
-        params.push(Box::new(format!("{}:00:00:00", start)));
+        sql.push_str(" AND substr(m.created_at, 1, 10) >= ?");
+        params.push(Box::new(start.clone()));
     }
     if let Some(ref end) = query.date_end {
-        sql.push_str(" AND m.created_at <= ?");
-        params.push(Box::new(format!("{}:23:59:59", end)));
+        sql.push_str(" AND substr(m.created_at, 1, 10) <= ?");
+        params.push(Box::new(end.clone()));
     }
 
     // Extension filter
@@ -286,15 +296,36 @@ mod tests {
     #[test]
     fn test_parse_date_filter_single() {
         let (start, end) = SearchQuery::parse_date_filter("2024-01-15");
-        assert_eq!(start, Some("2024-01-15".to_string()));
-        assert_eq!(end, Some("2024-01-15".to_string()));
+        assert_eq!(start, Some("2024:01:15".to_string()));
+        assert_eq!(end, Some("2024:01:15".to_string()));
     }
 
     #[test]
     fn test_parse_date_filter_range() {
         let (start, end) = SearchQuery::parse_date_filter("2024-01-01..2024-12-31");
-        assert_eq!(start, Some("2024-01-01".to_string()));
-        assert_eq!(end, Some("2024-12-31".to_string()));
+        assert_eq!(start, Some("2024:01:01".to_string()));
+        assert_eq!(end, Some("2024:12:31".to_string()));
+    }
+
+    #[test]
+    fn test_parse_date_filter_matches_db_prefix() {
+        // bounds must be directly comparable to the first 10 chars of a stored created_at
+        let stored = "2024:01:15 12:30:00.0+00:00";
+        let (start, end) = SearchQuery::parse_date_filter("2024-01-15");
+        assert!(stored[..10] >= *start.unwrap());
+        assert!(stored[..10] <= *end.unwrap());
+    }
+
+    #[test]
+    fn test_parse_date_filter_open_ended() {
+        assert_eq!(
+            SearchQuery::parse_date_filter("2024-01-01.."),
+            (Some("2024:01:01".to_string()), None)
+        );
+        assert_eq!(
+            SearchQuery::parse_date_filter("..2024-12-31"),
+            (None, Some("2024:12:31".to_string()))
+        );
     }
 
     #[test]

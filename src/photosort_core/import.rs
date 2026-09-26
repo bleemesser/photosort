@@ -7,7 +7,7 @@ use base64::{engine::general_purpose, Engine};
 use exiftool::ExifTool;
 use indicatif::{ProgressBar, ProgressStyle};
 use rayon::prelude::*;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use sha2::{Digest, Sha256};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -20,6 +20,63 @@ use walkdir::WalkDir;
 
 thread_local! {
     static EXIFTOOL: RefCell<Option<ExifTool>> = const { RefCell::new(None) };
+}
+
+/// Shut down the cached exiftool processes on this thread and on every rayon worker.
+///
+/// Call after metadata extraction. Thread-local destructors never run on rayon
+/// workers, so a skipped call leaves `-stay_open` exiftool processes orphaned.
+pub(crate) fn release_exiftools() {
+    EXIFTOOL.with(|cell| cell.borrow_mut().take());
+    rayon::broadcast(|_| EXIFTOOL.with(|cell| cell.borrow_mut().take()));
+}
+
+/// Call [`release_exiftools`] when dropped, including on early returns.
+pub(crate) struct ExiftoolGuard;
+
+impl Drop for ExiftoolGuard {
+    fn drop(&mut self) {
+        release_exiftools();
+    }
+}
+
+/// Filename suffix of in-progress copies. Scans and imports ignore these files.
+pub(crate) const PARTIAL_SUFFIX: &str = ".photosort-partial";
+
+/// Check whether `path` is an unfinished copy left by [`copy_atomic`].
+pub(crate) fn is_partial(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|n| n.to_string_lossy().ends_with(PARTIAL_SUFFIX))
+}
+
+/// Copy `source` to `dest` through a temporary file in the same directory.
+///
+/// A failed copy removes the temporary file and leaves `dest` untouched.
+pub(crate) fn copy_atomic(source: &Path, dest: &Path) -> io::Result<u64> {
+    let name = dest.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dest.with_file_name(format!(".{}{}", name, PARTIAL_SUFFIX));
+    let result = fs::copy(source, &tmp).and_then(|n| fs::rename(&tmp, dest).map(|_| n));
+    if result.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    result
+}
+
+/// Build the stored hash for the `n`th extra copy kept by "keep both" (n starts at 1).
+fn alt_hash(hash: &str, n: usize) -> String {
+    if n == 1 {
+        format!("{}-alt", hash)
+    } else {
+        format!("{}-alt{}", hash, n)
+    }
+}
+
+/// Check whether a stored media hash matches the actual content hash of its file.
+/// Media kept by "keep both" store a synthetic `-alt` hash.
+pub(crate) fn hash_matches(stored: &str, actual: &str) -> bool {
+    stored
+        .strip_prefix(actual)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with("-alt"))
 }
 
 const DB_FILE_NAME: &str = "library.db";
@@ -140,7 +197,7 @@ impl Library {
         let files: Vec<PathBuf> = WalkDir::new(source_dir)
             .into_iter()
             .filter_map(|e| e.ok())
-            .filter(|e| e.file_type().is_file())
+            .filter(|e| e.file_type().is_file() && !is_partial(e.path()))
             .map(|e| e.into_path())
             .collect();
 
@@ -152,6 +209,7 @@ impl Library {
         scan_bar.set_message("Scanning files");
 
         // Process files in parallel to extract metadata
+        let exiftools = ExiftoolGuard;
         let candidates: Vec<ImportCandidate> = files
             .par_iter()
             .filter_map(|path| {
@@ -167,6 +225,7 @@ impl Library {
                 }
             })
             .collect();
+        drop(exiftools);
 
         scan_bar.finish_with_message("Scan complete");
 
@@ -221,7 +280,14 @@ impl Library {
                             "B" => {
                                 // Keep both - add candidate as separate entry with modified hash
                                 // We use a synthetic hash to keep them separate
-                                let synthetic_hash = format!("{}-alt", candidate.hash);
+                                let mut n = 1;
+                                let synthetic_hash = loop {
+                                    let h = alt_hash(&candidate.hash, n);
+                                    if !unique_by_hash.contains_key(&h) && !self.db.hash_exists(&h)? {
+                                        break h;
+                                    }
+                                    n += 1;
+                                };
                                 let mut alt_candidate = candidate;
                                 alt_candidate.hash = synthetic_hash.clone();
                                 unique_by_hash.insert(synthetic_hash, alt_candidate);
@@ -252,7 +318,9 @@ impl Library {
             }
         }
 
-        let to_import: Vec<ImportCandidate> = unique_by_hash.into_values().collect();
+        let mut to_import: Vec<ImportCandidate> = unique_by_hash.into_values().collect();
+        // stable ordering so collision suffixes are deterministic across runs
+        to_import.sort_by(|a, b| a.source_path.cmp(&b.source_path));
         log::info!(
             "{} unique files to import ({} duplicates skipped)",
             to_import.len(),
@@ -287,52 +355,105 @@ impl Library {
         let mut file_copies: Vec<FileCopy> = Vec::new();
         let now = OffsetDateTime::now_local().unwrap_or_else(|_| OffsetDateTime::now_utc());
 
-        for candidate in &to_import {
+        // Destination paths claimed by this import, mapped to the source that claimed them.
+        // A claim by the same source is a genuinely shared file (e.g. one sidecar serving
+        // both the JPG and the DNG); a claim by a different source is a collision.
+        let mut claimed: HashMap<String, PathBuf> = HashMap::new();
+        let mut renamed = 0usize;
+
+        for candidate in &mut to_import {
             let rel_path = format!(
                 "{}/{}",
                 candidate.media_type.folder_name(),
                 candidate.created_at.format(PATH_DATE_FORMAT).unwrap()
             );
             let dest_dir = self.root.join(&rel_path);
-            let dest_path = dest_dir.join(&candidate.filename);
 
-            file_copies.push(FileCopy {
-                source: candidate.source_path.clone(),
-                destination: dest_path,
-            });
+            let original_filename = candidate.filename.clone();
+            let stem = file_stem_of(&original_filename);
+            let ext = extension_of(&original_filename);
 
-            // Add sidecar copies
-            for sidecar in &candidate.sidecars {
-                let sidecar_dest = dest_dir.join(&sidecar.filename);
-                file_copies.push(FileCopy {
-                    source: sidecar.source_path.clone(),
-                    destination: sidecar_dest,
-                });
+            // Find the smallest suffix for which the media file and every one of its
+            // sidecars can be placed without displacing an unrelated file. Media and
+            // sidecars are renamed together so editors keep finding the pair.
+            let mut suffix = 0usize;
+            let (media_name, sidecar_names) = loop {
+                let new_stem = if suffix == 0 {
+                    stem.to_string()
+                } else {
+                    format!("{}-{}", stem, suffix)
+                };
+                let media_name = join_stem_ext(&new_stem, &ext);
+                let sidecar_names: Vec<String> = candidate
+                    .sidecars
+                    .iter()
+                    .map(|sc| join_stem_ext(&new_stem, &extension_of(&sc.filename)))
+                    .collect();
+
+                let mut available = name_available(
+                    &dest_dir,
+                    &media_name,
+                    &candidate.source_path,
+                    &candidate.hash,
+                    &claimed,
+                );
+                if available {
+                    for (sc, name) in candidate.sidecars.iter().zip(&sidecar_names) {
+                        if !name_available(&dest_dir, name, &sc.source_path, &sc.hash, &claimed) {
+                            available = false;
+                            break;
+                        }
+                    }
+                }
+
+                if available {
+                    break (media_name, sidecar_names);
+                }
+                suffix += 1;
+            };
+
+            if media_name != original_filename {
+                renamed += 1;
+                log::warn!(
+                    "{} would collide with a different file in {}, importing as {}",
+                    original_filename,
+                    rel_path,
+                    media_name
+                );
+            }
+
+            claim(
+                &mut claimed,
+                &mut file_copies,
+                &dest_dir,
+                &media_name,
+                &candidate.source_path,
+                &candidate.hash,
+            );
+            candidate.filename = media_name;
+
+            for (sc, name) in candidate.sidecars.iter_mut().zip(sidecar_names) {
+                claim(
+                    &mut claimed,
+                    &mut file_copies,
+                    &dest_dir,
+                    &name,
+                    &sc.source_path,
+                    &sc.hash,
+                );
+                sc.filename = name;
             }
         }
 
-        // Deduplicate by destination path (handles case where JPG and DNG share sidecars)
-        let mut seen_destinations: HashMap<PathBuf, PathBuf> = HashMap::new();
-        let mut deduped_copies: Vec<FileCopy> = Vec::new();
-
-        for fc in file_copies {
-            match seen_destinations.entry(fc.destination.clone()) {
-                std::collections::hash_map::Entry::Vacant(e) => {
-                    e.insert(fc.source.clone());
-                    deduped_copies.push(fc);
-                }
-                std::collections::hash_map::Entry::Occupied(e) => {
-                    // Same destination from different source - skip (sidecar shared between JPG/DNG)
-                    log::debug!(
-                        "Skipping duplicate destination {} (already from {})",
-                        fc.destination.display(),
-                        e.get().display()
-                    );
-                }
-            }
+        if renamed > 0 {
+            println!(
+                "\n[!] {} file(s) renamed with a numeric suffix: a different file already \
+                 occupies the same library path (nothing was overwritten).",
+                renamed
+            );
         }
 
-        let file_copies = deduped_copies;
+        let to_import = to_import;
 
         // Perform copies
         let copy_bar = ProgressBar::new(file_copies.len() as u64).with_style(bar_style.clone());
@@ -355,7 +476,7 @@ impl Library {
             }
 
             // Copy file
-            if let Err(e) = fs::copy(&fc.source, &fc.destination) {
+            if let Err(e) = copy_atomic(&fc.source, &fc.destination) {
                 copy_failures.lock().unwrap().add(
                     fc.source.clone(),
                     fc.destination.clone(),
@@ -428,8 +549,8 @@ impl Library {
             // Insert sidecars
             for sidecar in &candidate.sidecars {
                 let modified_at_str = sidecar.modified_at.format(DB_DATE_FORMAT).unwrap();
-                tx.execute(
-                    "INSERT INTO sidecars (media_id, filename, filetype, file_size, hash, modified_at)
+                sidecars_imported += tx.execute(
+                    "INSERT OR IGNORE INTO sidecars (media_id, filename, filetype, file_size, hash, modified_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                     params![
                         media_id,
@@ -440,7 +561,6 @@ impl Library {
                         modified_at_str,
                     ],
                 )?;
-                sidecars_imported += 1;
             }
         }
 
@@ -461,6 +581,82 @@ impl Library {
             errors: 0,
         })
     }
+}
+
+fn file_stem_of(filename: &str) -> String {
+    Path::new(filename)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| filename.to_string())
+}
+
+fn extension_of(filename: &str) -> String {
+    Path::new(filename)
+        .extension()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default()
+}
+
+fn join_stem_ext(stem: &str, ext: &str) -> String {
+    if ext.is_empty() {
+        stem.to_string()
+    } else {
+        format!("{}.{}", stem, ext)
+    }
+}
+
+/// Key for the claimed-destination map. Case-folded because the default macOS file
+/// system treats names that differ only in case as the same file.
+fn claim_key(dest: &Path) -> String {
+    dest.to_string_lossy().to_lowercase()
+}
+
+/// Check whether `name` can be written in `dest_dir` on behalf of `source`, whose content
+/// hash is `hash`. It is available if it is unclaimed and absent (or already holds that
+/// content), or if the same source already claimed it.
+fn name_available(
+    dest_dir: &Path,
+    name: &str,
+    source: &Path,
+    hash: &str,
+    claimed: &HashMap<String, PathBuf>,
+) -> bool {
+    let dest = dest_dir.join(name);
+    match claimed.get(&claim_key(&dest)) {
+        Some(existing) => existing == source,
+        None => !dest.exists() || has_hash(&dest, hash),
+    }
+}
+
+/// Check whether the file at `path` has content hash `hash`. A read error counts as no.
+fn has_hash(path: &Path, hash: &str) -> bool {
+    hash_file(path).is_ok_and(|h| h == hash)
+}
+
+/// Record a claim on a destination, queueing a copy unless the same source already claimed it
+/// or the destination already holds the content.
+fn claim(
+    claimed: &mut HashMap<String, PathBuf>,
+    file_copies: &mut Vec<FileCopy>,
+    dest_dir: &Path,
+    name: &str,
+    source: &Path,
+    hash: &str,
+) {
+    let destination = dest_dir.join(name);
+    let key = claim_key(&destination);
+    if claimed.contains_key(&key) {
+        return;
+    }
+    claimed.insert(key, source.to_path_buf());
+    // copying over an identical file is wasted work, and truncates it when source is the destination
+    if destination.exists() && has_hash(&destination, hash) {
+        return;
+    }
+    file_copies.push(FileCopy {
+        source: source.to_path_buf(),
+        destination,
+    });
 }
 
 /// Process a source file and return import candidate if it's a media file.
@@ -542,8 +738,11 @@ fn process_source_file(path: &Path) -> Result<Option<ImportCandidate>> {
 /// Register a media file that already lives in the library tree into the database,
 /// at its current relative path (the file is not moved). Also registers its sidecars.
 /// Returns (media_added, sidecars_added). Used by `scan` to self-heal untracked files.
+///
+/// If the hash is already registered and that file is missing, the row is moved to this
+/// path. If that file still exists, this file is a duplicate and registration fails.
 pub(crate) fn register_inplace_file(
-    tx: &rusqlite::Transaction,
+    tx: &rusqlite::Connection,
     root: &Path,
     path: &Path,
     imported_at_str: &str,
@@ -559,6 +758,28 @@ pub(crate) fn register_inplace_file(
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_default();
     let created_at_str = candidate.created_at.format(DB_DATE_FORMAT).unwrap();
+
+    let existing = tx
+        .query_row(
+            "SELECT id, relpath, filename FROM media WHERE hash = ?1",
+            params![candidate.hash],
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+        )
+        .optional()?;
+    if let Some((id, relpath, filename)) = &existing {
+        let existing_path = root.join(relpath).join(filename);
+        if existing_path.exists() {
+            return Err(PhotosortError::Conflict(format!(
+                "duplicate of {}/{}, already in the library",
+                relpath, filename
+            )));
+        }
+        tx.execute(
+            "UPDATE media SET relpath = ?1, filename = ?2 WHERE id = ?3",
+            params![rel_dir, candidate.filename, id],
+        )?;
+        log::info!("{}/{} moved to {}/{}", relpath, filename, rel_dir, candidate.filename);
+    }
 
     let media_added = tx.execute(
         "INSERT OR IGNORE INTO media (hash, filename, relpath, media_type, filetype, file_size, created_at, imported_at,
@@ -583,7 +804,8 @@ pub(crate) fn register_inplace_file(
             candidate.exif.gps_lat,
             candidate.exif.gps_lon,
         ],
-    )? as u64;
+    )? as u64
+        + existing.is_some() as u64;
 
     let media_id: i64 = tx.query_row(
         "SELECT id FROM media WHERE hash = ?1",
@@ -673,5 +895,32 @@ impl std::fmt::Display for ImportStats {
             self.sidecars_imported,
             self.duplicates_skipped
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_hash_matches() {
+        assert!(hash_matches("abc=", "abc="));
+        assert!(hash_matches(&alt_hash("abc=", 1), "abc="));
+        assert!(hash_matches(&alt_hash("abc=", 3), "abc="));
+        assert!(!hash_matches("abc=", "abd="));
+        assert!(!hash_matches("abc=x", "abc="));
+    }
+
+    #[test]
+    fn test_copy_atomic_failure_leaves_nothing() {
+        let dir = assert_fs::TempDir::new().unwrap();
+        let dest = dir.path().join("out.jpg");
+        assert!(copy_atomic(&dir.path().join("missing.jpg"), &dest).is_err());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+
+        fs::write(dir.path().join("in.jpg"), b"data").unwrap();
+        copy_atomic(&dir.path().join("in.jpg"), &dest).unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"data");
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 2);
     }
 }

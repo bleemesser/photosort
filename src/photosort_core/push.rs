@@ -1,10 +1,12 @@
 use crate::photosort_core::error::{PhotosortError, Result};
-use crate::photosort_core::import::{Library, DB_DATE_FORMAT};
+use crate::photosort_core::import::{copy_atomic, hash_file, Library, DB_DATE_FORMAT};
+use crate::photosort_core::sidecar::rename_sidecar_for_media;
 use rusqlite::{params, Connection};
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use time::OffsetDateTime;
 
 /// Result of a push operation.
@@ -31,6 +33,18 @@ pub struct SidecarConflict {
     pub remote_size: i64,
     pub local_path: PathBuf,
     pub remote_path: PathBuf,
+    /// Remote media folder, which can differ from the local one.
+    pub remote_relpath: String,
+    /// Sidecar filename on the remote, derived from the remote media filename.
+    pub remote_sidecar_filename: String,
+}
+
+/// A local sidecar to copy onto an existing remote media.
+struct SidecarPush<'a> {
+    hash: &'a str,
+    local: &'a SidecarInfo,
+    remote_relpath: &'a str,
+    remote_filename: String,
 }
 
 /// Resolution choice for a conflict.
@@ -88,7 +102,10 @@ impl RemoteLibrary {
             // For SSH, check if library.db exists on remote
             let output = Command::new("ssh")
                 .arg(self.get_ssh_host())
-                .arg(format!("test -f {}/library.db && echo yes", self.get_ssh_path()))
+                .arg(format!(
+                "test -f {} && echo yes",
+                shell_quote(&format!("{}/library.db", self.get_ssh_path()))
+            ))
                 .output()?;
             Ok(output.status.success()
                 && String::from_utf8_lossy(&output.stdout).trim() == "yes")
@@ -115,7 +132,11 @@ impl RemoteLibrary {
         if self.is_ssh {
             // Copy remote DB to temp location
             let temp_dir = std::env::temp_dir();
-            let temp_db = temp_dir.join("photosort_remote_library.db");
+            // per-process name so concurrent pushes do not share a scratch DB
+            let temp_db = temp_dir.join(format!(
+                "photosort_remote_library_{}.db",
+                std::process::id()
+            ));
 
             let remote_db = format!("{}:{}/library.db", self.get_ssh_host(), self.get_ssh_path());
             let status = Command::new("scp")
@@ -133,6 +154,15 @@ impl RemoteLibrary {
         } else {
             Ok(self.local_path.as_ref().unwrap().join("library.db"))
         }
+    }
+}
+
+/// Delete the wrapped file when dropped.
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -177,6 +207,14 @@ pub fn push(
 
     // Get remote database for comparison
     let remote_db_path = remote.get_database_path()?;
+    // declared before the connection so the file is removed after the connection closes
+    let _temp_db = remote.is_ssh.then(|| TempFile(remote_db_path.clone()));
+    // fingerprint of the downloaded remote DB, to detect remote writes before uploading it back
+    let remote_db_cksum = if remote.is_ssh {
+        Some(local_cksum(&remote_db_path)?)
+    } else {
+        None
+    };
     let remote_conn = rusqlite::Connection::open(&remote_db_path)?;
 
     // Build maps of what exists in each library
@@ -192,7 +230,7 @@ pub fn push(
 
     // Categorize files
     let mut new_media: Vec<&MediaInfo> = Vec::new();
-    let mut sidecar_updates: Vec<(&str, &SidecarInfo)> = Vec::new();
+    let mut sidecar_updates: Vec<SidecarPush> = Vec::new();
     let mut conflicts: Vec<SidecarConflict> = Vec::new();
 
     for (hash, local_info) in &local_media {
@@ -200,20 +238,31 @@ pub fn push(
             // New media - doesn't exist on remote
             new_media.push(local_info);
         } else {
-            // Media exists on both - check sidecars
+            // Media exists on both - check sidecars. The remote copy can live under a
+            // different folder or name, so sidecars are placed relative to the remote media.
+            let remote_info = &remote_media[hash];
             if let Some(local_scs) = local_sidecars.get(hash) {
                 let remote_scs = remote_sidecars.get(hash);
 
                 for (sc_name, local_sc) in local_scs {
+                    let remote_name = rename_sidecar_for_media(sc_name, &remote_info.filename)
+                        .unwrap_or_else(|| sc_name.clone());
+                    let update = SidecarPush {
+                        hash: hash.as_str(),
+                        local: local_sc,
+                        remote_relpath: &remote_info.relpath,
+                        remote_filename: remote_name.clone(),
+                    };
                     if let Some(remote_scs_map) = remote_scs {
-                        if let Some(remote_sc) = remote_scs_map.get(sc_name) {
+                        if let Some(remote_sc) = remote_scs_map.get(&remote_name) {
                             // Sidecar exists on both - compare timestamps
-                            if local_sc.modified_at > remote_sc.modified_at {
+                            let order =
+                                compare_modified(&local_sc.modified_at, &remote_sc.modified_at);
+                            if order == Some(Ordering::Greater) {
                                 // Local is newer - push sidecar
-                                sidecar_updates.push((hash.as_str(), local_sc));
-                            } else if local_sc.modified_at < remote_sc.modified_at {
-                                // Remote is newer - CONFLICT
-                                let remote_info = remote_media.get(hash).unwrap();
+                                sidecar_updates.push(update);
+                            } else if order != Some(Ordering::Equal) {
+                                // Remote is newer or the order is unknown - CONFLICT
                                 conflicts.push(SidecarConflict {
                                     media_hash: hash.clone(),
                                     media_filename: local_info.filename.clone(),
@@ -229,7 +278,7 @@ pub fn push(
                                     remote_path: if remote.is_ssh {
                                         PathBuf::from(format!(
                                             "{}/{}",
-                                            remote_info.relpath, sc_name
+                                            remote_info.relpath, remote_name
                                         ))
                                     } else {
                                         remote
@@ -237,18 +286,20 @@ pub fn push(
                                             .as_ref()
                                             .unwrap()
                                             .join(&remote_info.relpath)
-                                            .join(sc_name)
+                                            .join(&remote_name)
                                     },
+                                    remote_relpath: remote_info.relpath.clone(),
+                                    remote_sidecar_filename: remote_name,
                                 });
                             }
                             // Same timestamp - already in sync, skip
                         } else {
                             // Sidecar doesn't exist on remote - push it
-                            sidecar_updates.push((hash.as_str(), local_sc));
+                            sidecar_updates.push(update);
                         }
                     } else {
                         // No sidecars on remote for this media - push it
-                        sidecar_updates.push((hash.as_str(), local_sc));
+                        sidecar_updates.push(update);
                     }
                 }
             }
@@ -263,6 +314,15 @@ pub fn push(
     println!("  Conflicts:        {}", conflicts.len());
     println!("─────────────────────────────────\n");
 
+    // New media are placed at their local relpath/filename. Skip any whose media or sidecar
+    // path is already taken on the remote by a different file.
+    let clashes = find_clashes(lib, &remote, &remote_paths, &new_media, &local_sidecars)?;
+    let is_clash = |m: &MediaInfo| {
+        new_media_targets(lib.root(), m, &local_sidecars)
+            .iter()
+            .any(|(rel, _)| clashes.contains(&rel.to_lowercase()))
+    };
+
     if new_media.is_empty() && sidecar_updates.is_empty() && conflicts.is_empty() {
         println!("Everything is in sync. Nothing to push.");
         return Ok(PushResult {
@@ -276,7 +336,8 @@ pub fn push(
     }
 
     // Handle conflicts interactively
-    let mut conflict_resolutions: HashMap<String, ConflictResolution> = HashMap::new();
+    // keyed by (media hash, sidecar filename): sidecar names are only unique per media
+    let mut conflict_resolutions: HashMap<(String, String), ConflictResolution> = HashMap::new();
     let mut all_local = false;
     let mut all_skip = false;
 
@@ -285,13 +346,11 @@ pub fn push(
 
         for conflict in &conflicts {
             if all_local {
-                conflict_resolutions
-                    .insert(conflict.sidecar_filename.clone(), ConflictResolution::UseLocal);
+                conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::UseLocal);
                 continue;
             }
             if all_skip {
-                conflict_resolutions
-                    .insert(conflict.sidecar_filename.clone(), ConflictResolution::Skip);
+                conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::Skip);
                 continue;
             }
 
@@ -313,26 +372,21 @@ pub fn push(
 
             match input.trim().to_uppercase().as_str() {
                 "L" => {
-                    conflict_resolutions
-                        .insert(conflict.sidecar_filename.clone(), ConflictResolution::UseLocal);
+                    conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::UseLocal);
                 }
                 "R" => {
-                    conflict_resolutions
-                        .insert(conflict.sidecar_filename.clone(), ConflictResolution::UseRemote);
+                    conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::UseRemote);
                 }
                 "A" => {
                     all_local = true;
-                    conflict_resolutions
-                        .insert(conflict.sidecar_filename.clone(), ConflictResolution::UseLocal);
+                    conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::UseLocal);
                 }
                 "N" => {
                     all_skip = true;
-                    conflict_resolutions
-                        .insert(conflict.sidecar_filename.clone(), ConflictResolution::Skip);
+                    conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::Skip);
                 }
                 _ => {
-                    conflict_resolutions
-                        .insert(conflict.sidecar_filename.clone(), ConflictResolution::Skip);
+                    conflict_resolutions.insert(conflict_key(conflict), ConflictResolution::Skip);
                 }
             }
             println!();
@@ -351,10 +405,7 @@ pub fn push(
             }
         }
 
-        let collisions: Vec<_> = new_media
-            .iter()
-            .filter(|m| remote_paths.contains(&format!("{}/{}", m.relpath, m.filename)))
-            .collect();
+        let collisions: Vec<_> = new_media.iter().filter(|m| is_clash(m)).collect();
         if !collisions.is_empty() {
             println!(
                 "\n[!] {} of these would be SKIPPED: a different file already occupies the same remote path:",
@@ -367,8 +418,8 @@ pub fn push(
 
         if !sidecar_updates.is_empty() {
             println!("\nWould update {} sidecars:", sidecar_updates.len());
-            for (_, sc) in sidecar_updates.iter().take(10) {
-                println!("  - {}", sc.filename);
+            for update in sidecar_updates.iter().take(10) {
+                println!("  - {}/{}", update.remote_relpath, update.remote_filename);
             }
             if sidecar_updates.len() > 10 {
                 println!("  ... and {} more", sidecar_updates.len() - 10);
@@ -398,28 +449,28 @@ pub fn push(
 
     // Track what was successfully pushed so we can register it in the remote DB.
     let mut pushed_media_hashes: Vec<String> = Vec::new();
-    let mut pushed_sidecar_updates: Vec<(String, String)> = Vec::new();
+    // (media hash, local sidecar filename, remote sidecar filename)
+    let mut pushed_sidecar_updates: Vec<(String, String, String)> = Vec::new();
     let mut media_conflicts = 0usize;
     let mut conflict_paths: Vec<String> = Vec::new();
 
     // Push new media files
     for media in &new_media {
-        let rel_file = format!("{}/{}", media.relpath, media.filename);
-        if remote_paths.contains(&rel_file) {
-            // A different file already occupies this remote path (same date+name, different
-            // content). Skip rather than silently overwrite it.
+        if is_clash(media) {
+            // A different file already occupies the media or a sidecar path on the remote.
+            // Skip rather than silently overwrite it.
             media_conflicts += 1;
-            conflict_paths.push(rel_file);
+            conflict_paths.push(format!("{}/{}", media.relpath, media.filename));
             continue;
         }
         let local_path = lib.root().join(&media.relpath).join(&media.filename);
-        let result = push_file(&local_path, &remote, &media.relpath)?;
-        if result {
-            files_pushed += 1;
-            pushed_media_hashes.push(media.hash.clone());
-            if let Ok(metadata) = std::fs::metadata(&local_path) {
-                bytes_transferred += metadata.len();
-            }
+        if !push_file(&local_path, &remote, &media.relpath, &media.filename)? {
+            continue;
+        }
+        files_pushed += 1;
+        pushed_media_hashes.push(media.hash.clone());
+        if let Ok(metadata) = std::fs::metadata(&local_path) {
+            bytes_transferred += metadata.len();
         }
 
         // Also push any sidecars for this media
@@ -427,7 +478,7 @@ pub fn push(
             for sc_name in sidecars.keys() {
                 let sc_path = lib.root().join(&media.relpath).join(sc_name);
                 if sc_path.exists() {
-                    let result = push_file(&sc_path, &remote, &media.relpath)?;
+                    let result = push_file(&sc_path, &remote, &media.relpath, sc_name)?;
                     if result {
                         sidecars_pushed += 1;
                         if let Ok(metadata) = std::fs::metadata(&sc_path) {
@@ -440,14 +491,23 @@ pub fn push(
     }
 
     // Push sidecar updates
-    for (hash, sc) in &sidecar_updates {
-        if let Some(media) = local_media.get(*hash) {
-            let sc_path = lib.root().join(&media.relpath).join(&sc.filename);
+    for update in &sidecar_updates {
+        if let Some(media) = local_media.get(update.hash) {
+            let sc_path = lib.root().join(&media.relpath).join(&update.local.filename);
             if sc_path.exists() {
-                let result = push_file(&sc_path, &remote, &media.relpath)?;
+                let result = push_file(
+                    &sc_path,
+                    &remote,
+                    update.remote_relpath,
+                    &update.remote_filename,
+                )?;
                 if result {
                     sidecars_pushed += 1;
-                    pushed_sidecar_updates.push(((*hash).to_string(), sc.filename.clone()));
+                    pushed_sidecar_updates.push((
+                        update.hash.to_string(),
+                        update.local.filename.clone(),
+                        update.remote_filename.clone(),
+                    ));
                     if let Ok(metadata) = std::fs::metadata(&sc_path) {
                         bytes_transferred += metadata.len();
                     }
@@ -458,20 +518,24 @@ pub fn push(
 
     // Handle resolved conflicts
     for conflict in &conflicts {
-        if let Some(resolution) = conflict_resolutions.get(&conflict.sidecar_filename) {
+        if let Some(resolution) = conflict_resolutions.get(&conflict_key(conflict)) {
             match resolution {
                 ConflictResolution::UseLocal => {
-                    if let Some(media) = local_media.get(&conflict.media_hash) {
-                        let result = push_file(&conflict.local_path, &remote, &media.relpath)?;
-                        if result {
-                            conflicts_resolved += 1;
-                            pushed_sidecar_updates.push((
-                                conflict.media_hash.clone(),
-                                conflict.sidecar_filename.clone(),
-                            ));
-                            if let Ok(metadata) = std::fs::metadata(&conflict.local_path) {
-                                bytes_transferred += metadata.len();
-                            }
+                    let result = push_file(
+                        &conflict.local_path,
+                        &remote,
+                        &conflict.remote_relpath,
+                        &conflict.remote_sidecar_filename,
+                    )?;
+                    if result {
+                        conflicts_resolved += 1;
+                        pushed_sidecar_updates.push((
+                            conflict.media_hash.clone(),
+                            conflict.sidecar_filename.clone(),
+                            conflict.remote_sidecar_filename.clone(),
+                        ));
+                        if let Ok(metadata) = std::fs::metadata(&conflict.local_path) {
+                            bytes_transferred += metadata.len();
                         }
                     }
                 }
@@ -509,15 +573,14 @@ pub fn push(
         for hash in &pushed_media_hashes {
             register_media_row(local_conn, &remote_conn, hash)?;
         }
-        for (media_hash, sidecar_filename) in &pushed_sidecar_updates {
-            upsert_sidecar_row(local_conn, &remote_conn, media_hash, sidecar_filename)?;
+        for (media_hash, local_name, remote_name) in &pushed_sidecar_updates {
+            upsert_sidecar_row(local_conn, &remote_conn, media_hash, local_name, remote_name)?;
         }
         remote_conn.execute_batch("COMMIT")?;
 
-        if remote.is_ssh {
+        if let Some(expected) = &remote_db_cksum {
             drop(remote_conn);
-            let dest = format!("{}:{}/library.db", remote.get_ssh_host(), remote.get_ssh_path());
-            Command::new("scp").arg(&remote_db_path).arg(&dest).status()?;
+            upload_remote_db(&remote, &remote_db_path, expected)?;
         }
     }
 
@@ -545,6 +608,183 @@ pub fn push(
         skipped,
         media_conflicts,
     })
+}
+
+/// Order two stored `modified_at` timestamps by instant. Return `None` if either fails to parse.
+fn compare_modified(a: &str, b: &str) -> Option<Ordering> {
+    let a = OffsetDateTime::parse(a, DB_DATE_FORMAT).ok()?;
+    let b = OffsetDateTime::parse(b, DB_DATE_FORMAT).ok()?;
+    Some(a.cmp(&b))
+}
+
+/// List the remote-relative paths and local sources a new media and its sidecars would occupy.
+fn new_media_targets(
+    root: &Path,
+    media: &MediaInfo,
+    local_sidecars: &HashMap<String, HashMap<String, SidecarInfo>>,
+) -> Vec<(String, PathBuf)> {
+    let dir = root.join(&media.relpath);
+    let mut targets = vec![(
+        format!("{}/{}", media.relpath, media.filename),
+        dir.join(&media.filename),
+    )];
+    if let Some(sidecars) = local_sidecars.get(&media.hash) {
+        for name in sidecars.keys() {
+            targets.push((format!("{}/{}", media.relpath, name), dir.join(name)));
+        }
+    }
+    targets
+}
+
+/// Find remote-relative paths (lowercased) of new media targets already taken on the remote.
+///
+/// A path is taken if the remote DB tracks it or a file exists there. On a mounted remote an
+/// existing untracked file with the same content as the local file does not count.
+fn find_clashes(
+    lib: &Library,
+    remote: &RemoteLibrary,
+    remote_paths: &HashSet<String>,
+    new_media: &[&MediaInfo],
+    local_sidecars: &HashMap<String, HashMap<String, SidecarInfo>>,
+) -> Result<HashSet<String>> {
+    let mut clashes = HashSet::new();
+    let mut unchecked = Vec::new();
+    for media in new_media {
+        for (rel, local) in new_media_targets(lib.root(), media, local_sidecars) {
+            let key = rel.to_lowercase();
+            if remote_paths.contains(&key) {
+                clashes.insert(key);
+            } else {
+                unchecked.push((rel, local));
+            }
+        }
+    }
+
+    if remote.is_ssh {
+        for rel in remote_existing(remote, unchecked.iter().map(|(rel, _)| rel.as_str()))? {
+            clashes.insert(rel.to_lowercase());
+        }
+    } else {
+        let root = remote.local_path.as_ref().unwrap();
+        for (rel, local) in unchecked {
+            let dest = root.join(&rel);
+            if dest.exists() && !same_file_contents(&dest, &local) {
+                clashes.insert(rel.to_lowercase());
+            }
+        }
+    }
+    Ok(clashes)
+}
+
+/// Compare two files by hash. A read error counts as different.
+fn same_file_contents(a: &Path, b: &Path) -> bool {
+    match (hash_file(a), hash_file(b)) {
+        (Ok(ha), Ok(hb)) => ha == hb,
+        _ => false,
+    }
+}
+
+/// Return which of the remote-relative paths exist on an SSH remote, in one round trip.
+fn remote_existing<'a>(
+    remote: &RemoteLibrary,
+    rels: impl Iterator<Item = &'a str>,
+) -> Result<Vec<String>> {
+    let input: String = rels.map(|r| format!("{}\n", r)).collect();
+    if input.is_empty() {
+        return Ok(Vec::new());
+    }
+    let script = format!(
+        "cd {} && while IFS= read -r f; do [ -e \"$f\" ] && printf '%s\\n' \"$f\"; done; true",
+        shell_quote(remote.get_ssh_path())
+    );
+    let mut child = Command::new("ssh")
+        .arg(remote.get_ssh_host())
+        .arg(script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()?;
+    child.stdin.take().unwrap().write_all(input.as_bytes())?;
+    let output = child.wait_with_output()?;
+    if !output.status.success() {
+        return Err(PhotosortError::Remote(
+            "Failed to check remote paths for conflicts".to_string(),
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(str::to_string)
+        .collect())
+}
+
+/// Run `cksum` on a local file and return its trimmed output.
+fn local_cksum(path: &Path) -> Result<String> {
+    let output = Command::new("cksum")
+        .stdin(std::fs::File::open(path)?)
+        .output()?;
+    if !output.status.success() {
+        return Err(PhotosortError::Remote("cksum failed".to_string()));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Upload the updated remote DB to a temporary name, then swap it in with `mv`.
+///
+/// The swap happens only if the remote `library.db` still matches `expected` (its `cksum`
+/// at download time) and has no pending WAL, so remote writes made meanwhile are not lost.
+fn upload_remote_db(remote: &RemoteLibrary, db_path: &Path, expected: &str) -> Result<()> {
+    let upload = format!("library.db.photosort-upload-{}", std::process::id());
+    let dest = format!(
+        "{}:{}/{}",
+        remote.get_ssh_host(),
+        remote.get_ssh_path(),
+        upload
+    );
+    let status = Command::new("scp").arg(db_path).arg(&dest).status()?;
+    if !status.success() {
+        return Err(PhotosortError::Remote(
+            "Files were pushed but the updated remote database could not be uploaded. \
+             Run `photosort scan` on the remote to register them."
+                .to_string(),
+        ));
+    }
+
+    let script = format!(
+        "cd {dir} && if [ \"$(cksum < library.db)\" = {expected} ] && [ ! -s library.db-wal ]; \
+         then mv -f {upload} library.db; else rm -f {upload}; exit 3; fi",
+        dir = shell_quote(remote.get_ssh_path()),
+        expected = shell_quote(expected),
+        upload = shell_quote(&upload),
+    );
+    let status = Command::new("ssh")
+        .arg(remote.get_ssh_host())
+        .arg(script)
+        .status()?;
+    match status.code() {
+        Some(0) => Ok(()),
+        Some(3) => Err(PhotosortError::Remote(
+            "Files were pushed but the remote database changed during the push, so it was not \
+             replaced. Run `photosort scan` on the remote to register the pushed files."
+                .to_string(),
+        )),
+        _ => Err(PhotosortError::Remote(
+            "Files were pushed but the remote database could not be replaced. \
+             Run `photosort scan` on the remote to register them."
+                .to_string(),
+        )),
+    }
+}
+
+/// Quote `s` as a single POSIX shell word.
+fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// Identify a conflict by the media it belongs to and the sidecar filename.
+fn conflict_key(conflict: &SidecarConflict) -> (String, String) {
+    (
+        conflict.media_hash.clone(),
+        conflict.sidecar_filename.clone(),
+    )
 }
 
 /// Copy a media row (and all its sidecars) from the local DB into the remote DB.
@@ -632,6 +872,7 @@ fn upsert_sidecar_row(
     remote: &Connection,
     media_hash: &str,
     sidecar_filename: &str,
+    remote_filename: &str,
 ) -> Result<()> {
     let remote_id: i64 = match remote.query_row(
         "SELECT id FROM media WHERE hash = ?1",
@@ -661,26 +902,32 @@ fn upsert_sidecar_row(
         },
     );
 
-    if let Ok((filename, filetype, file_size, sc_hash, modified_at)) = sc {
+    if let Ok((_, filetype, file_size, sc_hash, modified_at)) = sc {
         remote.execute(
             "INSERT OR REPLACE INTO sidecars (media_id, filename, filetype, file_size, hash, modified_at) \
              VALUES (?1,?2,?3,?4,?5,?6)",
-            params![remote_id, filename, filetype, file_size, sc_hash, modified_at],
+            params![remote_id, remote_filename, filetype, file_size, sc_hash, modified_at],
         )?;
     }
     Ok(())
 }
 
-/// Get the set of "relpath/filename" entries present in a database's media table.
+/// Get the lowercased "relpath/filename" of every media and sidecar tracked in a database.
+/// Lowercased because remote file systems are often case-insensitive.
 fn get_path_set(conn: &Connection) -> Result<HashSet<String>> {
     let mut set = HashSet::new();
-    let mut stmt = conn.prepare("SELECT relpath, filename FROM media")?;
+    let mut stmt = conn.prepare(
+        "SELECT relpath, filename FROM media
+         UNION ALL
+         SELECT m.relpath, s.filename FROM sidecars s JOIN media m ON s.media_id = m.id",
+    )?;
     let rows = stmt.query_map([], |row| {
         Ok(format!(
             "{}/{}",
             row.get::<_, String>(0)?,
             row.get::<_, String>(1)?
-        ))
+        )
+        .to_lowercase())
     })?;
     for row in rows {
         set.insert(row?);
@@ -744,33 +991,28 @@ fn get_sidecar_map(
     Ok(map)
 }
 
-/// Push a single file to the remote.
-fn push_file(local_path: &Path, remote: &RemoteLibrary, relpath: &str) -> Result<bool> {
+/// Push a single file to `relpath/name` on the remote.
+fn push_file(local_path: &Path, remote: &RemoteLibrary, relpath: &str, name: &str) -> Result<bool> {
     if !local_path.exists() {
         return Ok(false);
     }
 
     if remote.is_ssh {
         // Use rsync for SSH
-        let remote_dir = format!(
-            "{}:{}/{}",
-            remote.path.split(':').next().unwrap_or(""),
-            remote.path.split(':').nth(1).unwrap_or(""),
-            relpath
-        );
+        let ssh_host = remote.get_ssh_host();
+        let ssh_path = remote.get_ssh_path();
+        let remote_file = format!("{}:{}/{}/{}", ssh_host, ssh_path, relpath, name);
 
         // Ensure remote directory exists
-        let ssh_host = remote.path.split(':').next().unwrap_or("");
-        let ssh_path = remote.path.split(':').nth(1).unwrap_or("");
         Command::new("ssh")
             .arg(ssh_host)
-            .arg(format!("mkdir -p {}/{}", ssh_path, relpath))
+            .arg(format!("mkdir -p {}", shell_quote(&format!("{}/{}", ssh_path, relpath))))
             .status()?;
 
         let status = Command::new("rsync")
             .arg("-av")
             .arg(local_path)
-            .arg(&remote_dir)
+            .arg(&remote_file)
             .status()?;
 
         Ok(status.success())
@@ -779,8 +1021,7 @@ fn push_file(local_path: &Path, remote: &RemoteLibrary, relpath: &str) -> Result
         let remote_path = remote.local_path.as_ref().unwrap().join(relpath);
         std::fs::create_dir_all(&remote_path)?;
 
-        let dest = remote_path.join(local_path.file_name().unwrap());
-        std::fs::copy(local_path, &dest)?;
+        copy_atomic(local_path, &remote_path.join(name))?;
         Ok(true)
     }
 }
@@ -794,6 +1035,26 @@ mod tests {
         // This test just validates the parsing logic
         let result = RemoteLibrary::parse("/some/nonexistent/path");
         assert!(result.is_err()); // Should fail because path doesn't exist
+    }
+
+    #[test]
+    fn test_compare_modified_uses_instants() {
+        // 12:00 UTC is earlier than 08:00 at UTC-7 (15:00 UTC)
+        assert_eq!(
+            compare_modified("2024:01:01 12:00:00.0+00:00", "2024:01:01 08:00:00.0-07:00"),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            compare_modified("2024:01:01 15:00:00.0+00:00", "2024:01:01 08:00:00.0-07:00"),
+            Some(Ordering::Equal)
+        );
+        assert_eq!(compare_modified("garbage", "2024:01:01 08:00:00.0-07:00"), None);
+    }
+
+    #[test]
+    fn test_shell_quote() {
+        assert_eq!(shell_quote("a b"), "'a b'");
+        assert_eq!(shell_quote("it's"), "'it'\\''s'");
     }
 
     #[test]
