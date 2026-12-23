@@ -25,7 +25,8 @@ pub struct Sidecar {
 }
 
 /// Find all sidecar files associated with a media file.
-/// Sidecars have the same base name but different extensions.
+/// Sidecars have the same base name but different extensions. Extensions are matched in
+/// lowercase and uppercase (cameras and iPhones write `.XMP` and `.AAE`), lowercase first.
 ///
 /// Example: For "photo.jpg", finds "photo.xmp", "photo.photo-edit", etc.
 pub fn find_sidecars(media_path: &Path) -> Vec<PathBuf> {
@@ -42,10 +43,11 @@ pub fn find_sidecars(media_path: &Path) -> Vec<PathBuf> {
 
     // Check for each sidecar extension
     for ext in SIDECAR_EXTENSIONS {
-        let sidecar_path = parent.join(format!("{}.{}", stem, ext));
-        if sidecar_path.exists() && sidecar_path.is_file() {
-            sidecars.push(sidecar_path);
-        }
+        let found = [ext.to_string(), ext.to_uppercase()]
+            .iter()
+            .map(|e| parent.join(format!("{}.{}", stem, e)))
+            .find(|p| p.is_file());
+        sidecars.extend(found);
     }
 
     sidecars

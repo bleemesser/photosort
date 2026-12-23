@@ -1,9 +1,10 @@
 use crate::photosort_core::error::{PhotosortError, Result};
-use crate::photosort_core::media::ExifMetadata;
-use exiftool::ExifTool;
+use crate::photosort_core::media::{ExifMetadata, MediaType};
+use exiftool::{ExifTool, ExifToolError};
 use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
+use std::time::SystemTime;
 use time::{OffsetDateTime, PrimitiveDateTime, UtcOffset};
 
 /// Date format used in EXIF data.
@@ -13,27 +14,35 @@ const EXIF_DATE_FORMAT: &[time::format_description::FormatItem] =
 const EXIF_OFFSET_FORMAT: &[time::format_description::FormatItem] =
     time::macros::format_description!("[offset_hour]:[offset_minute]");
 
-/// Raw EXIF data from exiftool using flexible Value types for fields that vary.
+/// Raw EXIF data from exiftool. Every field is a Value because exiftool prints any tag that
+/// looks like a number as one, for example a camera model of "300".
 #[derive(Deserialize, Debug, Default)]
 #[serde(rename_all = "PascalCase")]
-#[allow(dead_code)]
 struct RawExifInfo {
-    #[serde(rename = "MIMEType", default)]
-    mime_type: String,
     #[serde(default)]
-    date_time_original: String,
+    date_time_original: Option<Value>,
     #[serde(default)]
-    create_date: String,
+    create_date: Option<Value>,
     #[serde(default)]
-    offset_time_original: Option<String>,
+    media_create_date: Option<Value>,
+    /// Local capture time with offset, written by Apple devices to videos.
     #[serde(default)]
-    offset_time: Option<String>,
+    creation_date: Option<Value>,
+    /// Local capture time with offset, written by Sony cameras to videos.
     #[serde(default)]
-    make: Option<String>,
+    creation_date_value: Option<Value>,
     #[serde(default)]
-    model: Option<String>,
+    offset_time_original: Option<Value>,
+    #[serde(default)]
+    offset_time_digitized: Option<Value>,
+    #[serde(default)]
+    offset_time: Option<Value>,
+    #[serde(default)]
+    make: Option<Value>,
+    #[serde(default)]
+    model: Option<Value>,
     #[serde(rename = "LensModel", default)]
-    lens_model: Option<String>,
+    lens_model: Option<Value>,
     #[serde(default)]
     focal_length: Option<Value>,  // Can be string "50 mm" or number
     #[serde(rename = "FNumber", default)]
@@ -130,28 +139,71 @@ pub struct ExtractedMetadata {
     pub exif: ExifMetadata,
 }
 
-/// Extract metadata from a media file using exiftool.
-pub fn extract_metadata(exiftool: &mut ExifTool, path: &Path) -> Result<ExtractedMetadata> {
-    let raw: RawExifInfo = exiftool.read_metadata(path, &[]).map_err(|e| {
-        PhotosortError::MetadataExtraction {
-            path: path.to_path_buf(),
-            reason: e.to_string(),
-        }
-    })?;
+/// Read the text of a tag that exiftool may have printed as a number.
+fn value_to_text(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
 
-    // Parse creation date with fallback chain
-    let created_at = parse_exif_date(&raw.create_date, raw.offset_time.as_deref())
-        .or_else(|_| {
-            parse_exif_date(&raw.date_time_original, raw.offset_time_original.as_deref())
-        })
-        .or_else(|_| {
-            // Fallback to file creation time
-            std::fs::metadata(path)
-                .and_then(|m| m.created())
-                .map(OffsetDateTime::from)
-                .map_err(PhotosortError::Io)
-        })
-        .unwrap_or_else(|_| {
+/// Fail unless exiftool can be run. Without it every file would get a wrong date.
+pub fn require_exiftool() -> Result<()> {
+    if exiftool_available() {
+        return Ok(());
+    }
+    Err(PhotosortError::Exiftool(
+        "exiftool was not found in PATH. It is needed to read capture dates, so no files were \
+         added. Install it from https://exiftool.org or your package manager, then run this again."
+            .to_string(),
+    ))
+}
+
+/// Extract metadata from a media file using exiftool.
+///
+/// Fails only if exiftool itself stops working. A file that it cannot parse gets the date of
+/// the file and no metadata.
+pub fn extract_metadata(
+    exiftool: &mut ExifTool,
+    path: &Path,
+    media_type: MediaType,
+) -> Result<ExtractedMetadata> {
+    // QuickTime stores UTC. This makes exiftool print it as local time with an offset
+    let args: &[&str] = match media_type {
+        MediaType::Video => &["-api", "QuickTimeUTC=1"],
+        MediaType::Image => &[],
+    };
+    // absolute, since exiftool would read a leading dash as an option
+    let absolute = std::path::absolute(path)?;
+    let raw: RawExifInfo = if absolute.to_string_lossy().contains(['\n', '\r']) {
+        // arguments are sent one per line, so the rest of this name would be read as options
+        log::warn!("{:?}: not reading metadata, the name contains a line break", path);
+        RawExifInfo::default()
+    } else {
+        match exiftool.read_metadata(&absolute, args) {
+            Ok(raw) => raw,
+            Err(
+                e @ (ExifToolError::ExifToolNotFound(_)
+                | ExifToolError::Io(_)
+                | ExifToolError::ProcessTerminated
+                | ExifToolError::StderrDisconnected),
+            ) => {
+                return Err(PhotosortError::MetadataExtraction {
+                    path: path.to_path_buf(),
+                    reason: e.to_string(),
+                });
+            }
+            Err(e) => {
+                log::warn!("No metadata in {}, using the file date: {}", path.display(), e);
+                RawExifInfo::default()
+            }
+        }
+    };
+
+    let created_at = capture_date(&raw, media_type)
+        .or_else(|| file_date(path))
+        .unwrap_or_else(|| {
             log::warn!(
                 "Could not determine creation date for {}, using current time",
                 path.display()
@@ -169,9 +221,9 @@ pub fn extract_metadata(exiftool: &mut ExifTool, path: &Path) -> Result<Extracte
     });
 
     let exif = ExifMetadata {
-        camera_make: raw.make,
-        camera_model: raw.model,
-        lens: raw.lens_model,
+        camera_make: raw.make.as_ref().and_then(value_to_text),
+        camera_model: raw.model.as_ref().and_then(value_to_text),
+        lens: raw.lens_model.as_ref().and_then(value_to_text),
         focal_length: raw.focal_length.as_ref().and_then(value_to_string),
         aperture,
         shutter_speed: raw.exposure_time.as_ref().and_then(value_to_string),
@@ -183,29 +235,76 @@ pub fn extract_metadata(exiftool: &mut ExifTool, path: &Path) -> Result<Extracte
     Ok(ExtractedMetadata { created_at, exif })
 }
 
-/// Parse an EXIF date string with optional timezone offset.
-fn parse_exif_date(date_str: &str, offset_str: Option<&str>) -> Result<OffsetDateTime> {
-    if date_str.is_empty() {
-        return Err(PhotosortError::InvalidDateFormat("empty date".to_string()));
-    }
+/// Get the capture time from metadata, preferring tags that carry their own offset.
+fn capture_date(raw: &RawExifInfo, media_type: MediaType) -> Option<OffsetDateTime> {
+    let digitized_offset = raw.offset_time_digitized.as_ref().or(raw.offset_time.as_ref());
+    let tags = match media_type {
+        MediaType::Image => vec![
+            (&raw.create_date, digitized_offset),
+            (&raw.date_time_original, raw.offset_time_original.as_ref()),
+        ],
+        MediaType::Video => vec![
+            (&raw.creation_date, None),
+            (&raw.creation_date_value, None),
+            (&raw.date_time_original, raw.offset_time_original.as_ref()),
+            (&raw.create_date, None),
+            (&raw.media_create_date, None),
+        ],
+    };
+    tags.into_iter().find_map(|(date, offset)| {
+        let offset = offset.and_then(Value::as_str);
+        parse_exif_date(date.as_ref()?.as_str()?, offset)
+            .ok()
+            // 1904 is the zero of the QuickTime clock, written by devices without a date
+            .filter(|d| d.year() > 1904)
+    })
+}
 
-    let date_time = PrimitiveDateTime::parse(date_str, EXIF_DATE_FORMAT)
+/// Get the earlier of a file's creation and modification times. Copying a file resets the
+/// first but usually keeps the second.
+fn file_date(path: &Path) -> Option<OffsetDateTime> {
+    let metadata = std::fs::metadata(path).ok()?;
+    let times: [Option<SystemTime>; 2] = [metadata.modified().ok(), metadata.created().ok()];
+    times
+        .into_iter()
+        .flatten()
+        .map(|t| to_local(t.into()))
+        // 1970 and 1980 are the zeros of the Unix and FAT clocks
+        .filter(|t| t.year() > 1980)
+        .min()
+}
+
+/// Parse an EXIF date string. An offset or `Z` in the string wins over `offset_str`, and
+/// without either the local timezone is assumed. A `Z` time is converted to local time.
+fn parse_exif_date(date_str: &str, offset_str: Option<&str>) -> Result<OffsetDateTime> {
+    let invalid = || PhotosortError::InvalidDateFormat(date_str.to_string());
+    let (date, rest) = date_str.split_at_checked(19).ok_or_else(invalid)?;
+    let date_time = PrimitiveDateTime::parse(date, EXIF_DATE_FORMAT)
         .map_err(|e| PhotosortError::InvalidDateFormat(e.to_string()))?;
 
-    let offset = match offset_str {
-        Some(o) if !o.is_empty() => UtcOffset::parse(o, EXIF_OFFSET_FORMAT)
-            .unwrap_or_else(|_| get_local_offset()),
-        _ => get_local_offset(),
+    // rest is an optional fraction, then an optional offset, then sometimes " DST"
+    let rest = match rest.strip_prefix('.') {
+        Some(fraction) => fraction.trim_start_matches(|c: char| c.is_ascii_digit()),
+        None => rest,
     };
-
+    let zone = rest.split_whitespace().next().or(offset_str).unwrap_or_default();
+    if zone == "Z" {
+        return Ok(to_local(date_time.assume_utc()));
+    }
+    let offset = UtcOffset::parse(zone, EXIF_OFFSET_FORMAT)
+        .unwrap_or_else(|_| local_offset_of(date_time));
     Ok(date_time.assume_offset(offset))
 }
 
-/// Get the local timezone offset, falling back to UTC if unavailable.
-fn get_local_offset() -> UtcOffset {
-    OffsetDateTime::now_local()
-        .map(|dt| dt.offset())
-        .unwrap_or(UtcOffset::UTC)
+fn to_local(t: OffsetDateTime) -> OffsetDateTime {
+    t.to_offset(UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC))
+}
+
+/// Get the local timezone offset in effect at a local date and time.
+fn local_offset_of(local: PrimitiveDateTime) -> UtcOffset {
+    let offset_at = |t| UtcOffset::local_offset_at(t).unwrap_or(UtcOffset::UTC);
+    let guess = offset_at(local.assume_utc());
+    offset_at(local.assume_offset(guess))
 }
 
 /// Check if exiftool is available on the system.
@@ -235,6 +334,23 @@ mod tests {
     fn test_parse_exif_date_without_offset() {
         let date = parse_exif_date("2024:12:25 08:00:00", None);
         assert!(date.is_ok());
+    }
+
+    #[test]
+    fn test_parse_exif_date_with_embedded_offset() {
+        for s in [
+            "2024:07:01 21:30:00-04:00",
+            "2024:07:01 21:30:00.25-04:00",
+            "2024:07:01 21:30:00-04:00 DST",
+        ] {
+            let dt = parse_exif_date(s, Some("+09:00")).unwrap();
+            assert_eq!((dt.day(), dt.hour()), (1, 21), "{s}");
+            assert_eq!(dt.offset().whole_hours(), -4, "{s}");
+        }
+        let utc = parse_exif_date("2024:07:02 01:30:00Z", None).unwrap();
+        assert_eq!(utc.unix_timestamp(), 1_719_883_800);
+        assert!(parse_exif_date("0000:00:00 00:00:00", None).is_err());
+        assert!(parse_exif_date("2024:07:0\u{e9}", None).is_err());
     }
 
     #[test]

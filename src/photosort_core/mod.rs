@@ -9,6 +9,7 @@ pub mod sidecar;
 pub mod backup;
 pub mod exif;
 pub mod import;
+mod prompt;
 pub mod push;
 pub mod scan;
 pub mod search;

@@ -1,3 +1,4 @@
+use crate::photosort_core::sidecar::is_sidecar;
 use std::path::Path;
 use std::process::Command;
 use time::OffsetDateTime;
@@ -84,6 +85,10 @@ pub fn detect_media_type(path: &Path) -> Option<MediaType> {
         if VIDEO_EXTENSIONS.contains(&ext_lower.as_str()) {
             return Some(MediaType::Video);
         }
+    }
+
+    if is_sidecar(path) {
+        return None;
     }
 
     // For unknown extensions, try ffprobe to detect video

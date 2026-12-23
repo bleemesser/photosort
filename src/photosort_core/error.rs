@@ -14,7 +14,7 @@ pub enum PhotosortError {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),
 
-    #[error("Failed to copy files: {0} files failed")]
+    #[error("Failed to copy files, nothing was added to the library:\n{0}")]
     CopyFailed(CopyFailures),
 
     // Filesystem errors

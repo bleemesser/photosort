@@ -1,5 +1,5 @@
 use crate::photosort_core::cli::{MediaTypeFilter, OutputFormat};
-use crate::photosort_core::error::Result;
+use crate::photosort_core::error::{PhotosortError, Result};
 use crate::photosort_core::import::Library;
 use serde::Serialize;
 use std::path::PathBuf;
@@ -37,75 +37,85 @@ pub struct SearchResult {
 impl SearchQuery {
     /// Parse a date filter string like "2024-01-01" or "2024-01-01..2024-12-31".
     /// Bounds are normalized to the database date format (`YYYY:MM:DD`).
-    pub fn parse_date_filter(date_str: &str) -> (Option<String>, Option<String>) {
-        if date_str.contains("..") {
-            let parts: Vec<&str> = date_str.split("..").collect();
-            if parts.len() == 2 {
-                return (
-                    normalize_date_bound(parts[0]),
-                    normalize_date_bound(parts[1]),
-                );
-            }
+    pub fn parse_date_filter(date_str: &str) -> Result<(Option<String>, Option<String>)> {
+        if let Some((start, end)) = date_str.split_once("..") {
+            return Ok((normalize_date_bound(start)?, normalize_date_bound(end)?));
         }
         // Single date - search for that exact day
-        let day = normalize_date_bound(date_str);
-        (day.clone(), day)
+        let day = normalize_date_bound(date_str)?;
+        Ok((day.clone(), day))
     }
 
-    /// Parse a size filter string like ">10MB", "<1MB", or "5MB..50MB"
-    pub fn parse_size_filter(size_str: &str) -> (Option<i64>, Option<i64>) {
+    /// Parse a size filter string like ">10MB", "<1MB", or "5MB..50MB" into inclusive bounds.
+    pub fn parse_size_filter(size_str: &str) -> Result<(Option<i64>, Option<i64>)> {
         let size_str = size_str.trim();
 
         // Handle range: "5MB..50MB"
-        if size_str.contains("..") {
-            let parts: Vec<&str> = size_str.split("..").collect();
-            if parts.len() == 2 {
-                return (
-                    parse_size_value(parts[0]),
-                    parse_size_value(parts[1]),
-                );
-            }
+        if let Some((min, max)) = size_str.split_once("..") {
+            let bound = |s: &str| {
+                if s.trim().is_empty() { Ok(None) } else { parse_size_value(s).map(Some) }
+            };
+            return Ok((bound(min)?, bound(max)?));
         }
 
         // Handle comparison operators
+        if let Some(rest) = size_str.strip_prefix(">=") {
+            return Ok((Some(parse_size_value(rest)?), None));
+        }
+        if let Some(rest) = size_str.strip_prefix("<=") {
+            return Ok((None, Some(parse_size_value(rest)?)));
+        }
         if let Some(rest) = size_str.strip_prefix('>') {
-            return (parse_size_value(rest), None);
+            return Ok((Some(parse_size_value(rest)?.saturating_add(1)), None));
         }
         if let Some(rest) = size_str.strip_prefix('<') {
-            return (None, parse_size_value(rest));
+            return Ok((None, Some(parse_size_value(rest)? - 1)));
         }
 
         // Exact size
-        let size = parse_size_value(size_str);
-        (size, size)
+        let size = parse_size_value(size_str)?;
+        Ok((Some(size), Some(size)))
     }
 }
 
 /// Normalize a user-supplied date to the `YYYY:MM:DD` form used in the database,
 /// accepting either dashes or colons as separators. Return `None` for an empty bound.
-fn normalize_date_bound(s: &str) -> Option<String> {
-    let s = s.trim();
-    (!s.is_empty()).then(|| s.replace('-', ":"))
+fn normalize_date_bound(s: &str) -> Result<Option<String>> {
+    let input = s.trim();
+    if input.is_empty() {
+        return Ok(None);
+    }
+    let s = input.replace('-', ":");
+    let format = time::macros::format_description!("[year]:[month]:[day]");
+    time::Date::parse(&s, format)
+        .map_err(|_| PhotosortError::Argument(format!("invalid date '{}', expected YYYY-MM-DD", input)))?;
+    Ok(Some(s))
 }
 
-/// Parse a size value like "10MB" or "1GB" into bytes.
-fn parse_size_value(s: &str) -> Option<i64> {
-    let s = s.trim().to_uppercase();
+/// Parse a size value like "10MB" or "1.5GB" into bytes.
+fn parse_size_value(s: &str) -> Result<i64> {
+    let upper = s.trim().to_uppercase();
 
-    let (num_part, multiplier) = if let Some(rest) = s.strip_suffix("GB") {
+    let (num_part, multiplier) = if let Some(rest) = upper.strip_suffix("GB") {
         (rest, 1_073_741_824i64)
-    } else if let Some(rest) = s.strip_suffix("MB") {
+    } else if let Some(rest) = upper.strip_suffix("MB") {
         (rest, 1_048_576i64)
-    } else if let Some(rest) = s.strip_suffix("KB") {
+    } else if let Some(rest) = upper.strip_suffix("KB") {
         (rest, 1_024i64)
-    } else if let Some(rest) = s.strip_suffix('B') {
+    } else if let Some(rest) = upper.strip_suffix('B') {
         (rest, 1i64)
     } else {
         // Assume bytes if no suffix
-        (s.as_str(), 1i64)
+        (upper.as_str(), 1i64)
     };
 
-    num_part.trim().parse::<i64>().ok().map(|n| n * multiplier)
+    match num_part.trim().parse::<f64>() {
+        Ok(n) if n.is_finite() && n >= 0.0 => Ok((n * multiplier as f64) as i64),
+        _ => Err(PhotosortError::Argument(format!(
+            "invalid size '{}', expected a number with an optional KB, MB, or GB suffix",
+            s.trim()
+        ))),
+    }
 }
 
 /// Execute a search query on the library.
@@ -282,10 +292,11 @@ fn format_size(bytes: i64) -> String {
 }
 
 fn truncate_str(s: &str, max_len: usize) -> String {
-    if s.len() <= max_len {
+    if s.chars().count() <= max_len {
         s.to_string()
     } else {
-        format!("{}...", &s[..max_len - 3])
+        let head: String = s.chars().take(max_len - 3).collect();
+        format!("{}...", head)
     }
 }
 
@@ -295,14 +306,14 @@ mod tests {
 
     #[test]
     fn test_parse_date_filter_single() {
-        let (start, end) = SearchQuery::parse_date_filter("2024-01-15");
+        let (start, end) = SearchQuery::parse_date_filter("2024-01-15").unwrap();
         assert_eq!(start, Some("2024:01:15".to_string()));
         assert_eq!(end, Some("2024:01:15".to_string()));
     }
 
     #[test]
     fn test_parse_date_filter_range() {
-        let (start, end) = SearchQuery::parse_date_filter("2024-01-01..2024-12-31");
+        let (start, end) = SearchQuery::parse_date_filter("2024-01-01..2024-12-31").unwrap();
         assert_eq!(start, Some("2024:01:01".to_string()));
         assert_eq!(end, Some("2024:12:31".to_string()));
     }
@@ -311,7 +322,7 @@ mod tests {
     fn test_parse_date_filter_matches_db_prefix() {
         // bounds must be directly comparable to the first 10 chars of a stored created_at
         let stored = "2024:01:15 12:30:00.0+00:00";
-        let (start, end) = SearchQuery::parse_date_filter("2024-01-15");
+        let (start, end) = SearchQuery::parse_date_filter("2024-01-15").unwrap();
         assert!(stored[..10] >= *start.unwrap());
         assert!(stored[..10] <= *end.unwrap());
     }
@@ -319,41 +330,44 @@ mod tests {
     #[test]
     fn test_parse_date_filter_open_ended() {
         assert_eq!(
-            SearchQuery::parse_date_filter("2024-01-01.."),
+            SearchQuery::parse_date_filter("2024-01-01..").unwrap(),
             (Some("2024:01:01".to_string()), None)
         );
         assert_eq!(
-            SearchQuery::parse_date_filter("..2024-12-31"),
+            SearchQuery::parse_date_filter("..2024-12-31").unwrap(),
             (None, Some("2024:12:31".to_string()))
         );
     }
 
     #[test]
     fn test_parse_size_filter_gt() {
-        let (min, max) = SearchQuery::parse_size_filter(">10MB");
-        assert_eq!(min, Some(10_485_760));
+        let (min, max) = SearchQuery::parse_size_filter(">10MB").unwrap();
+        assert_eq!(min, Some(10_485_761));
         assert_eq!(max, None);
     }
 
     #[test]
     fn test_parse_size_filter_lt() {
-        let (min, max) = SearchQuery::parse_size_filter("<1GB");
+        let (min, max) = SearchQuery::parse_size_filter("<1GB").unwrap();
         assert_eq!(min, None);
-        assert_eq!(max, Some(1_073_741_824));
+        assert_eq!(max, Some(1_073_741_823));
     }
 
     #[test]
     fn test_parse_size_filter_range() {
-        let (min, max) = SearchQuery::parse_size_filter("5MB..50MB");
+        let (min, max) = SearchQuery::parse_size_filter("5MB..50MB").unwrap();
         assert_eq!(min, Some(5_242_880));
         assert_eq!(max, Some(52_428_800));
     }
 
     #[test]
     fn test_parse_size_value() {
-        assert_eq!(parse_size_value("100"), Some(100));
-        assert_eq!(parse_size_value("1KB"), Some(1024));
-        assert_eq!(parse_size_value("10MB"), Some(10_485_760));
-        assert_eq!(parse_size_value("1GB"), Some(1_073_741_824));
+        assert_eq!(parse_size_value("1.5KB").unwrap(), 1536);
+        assert!(parse_size_value("big").is_err());
+        assert!(parse_size_value("-1MB").is_err());
+        assert_eq!(parse_size_value("100").unwrap(), 100);
+        assert_eq!(parse_size_value("1KB").unwrap(), 1024);
+        assert_eq!(parse_size_value("10MB").unwrap(), 10_485_760);
+        assert_eq!(parse_size_value("1GB").unwrap(), 1_073_741_824);
     }
 }

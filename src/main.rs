@@ -1,7 +1,7 @@
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::Parser;
 use photosort::photosort_core::{Cli, Commands};
-use photosort::photosort_core::import::Library;
+use photosort::photosort_core::import::{lock_library, Library};
 use simplelog::{CombinedLogger, Config, LevelFilter, SharedLogger, TermLogger, WriteLogger};
 use std::fs::File;
 
@@ -50,6 +50,15 @@ fn main() -> Result<()> {
                 if stats.duplicates_skipped > 0 {
                     println!("  {} duplicates skipped", stats.duplicates_skipped);
                 }
+                if stats.media_restored > 0 {
+                    println!("  {} missing library files restored", stats.media_restored);
+                }
+            }
+            if stats.errors > 0 {
+                bail!(
+                    "{} source file(s) or folder(s) could not be read and were not imported (see warnings above)",
+                    stats.errors
+                );
             }
         }
 
@@ -58,6 +67,7 @@ fn main() -> Result<()> {
             verify_media,
         } => {
             let mut lib = Library::open(&library_dir)?;
+            let _lock = lock_library(&library_dir)?;
             let result = photosort::photosort_core::scan::scan_library(&lib, verify_media)?;
             photosort::photosort_core::scan::handle_scan_results(&mut lib, &result)?;
         }
@@ -88,7 +98,7 @@ fn main() -> Result<()> {
 
             // Parse date filter
             if let Some(date_str) = date {
-                let (start, end) = SearchQuery::parse_date_filter(&date_str);
+                let (start, end) = SearchQuery::parse_date_filter(&date_str)?;
                 query.date_start = start;
                 query.date_end = end;
             }
@@ -100,7 +110,7 @@ fn main() -> Result<()> {
 
             // Parse size filter
             if let Some(size_str) = size {
-                let (min, max) = SearchQuery::parse_size_filter(&size_str);
+                let (min, max) = SearchQuery::parse_size_filter(&size_str)?;
                 query.min_size = min;
                 query.max_size = max;
             }
@@ -188,6 +198,9 @@ fn main() -> Result<()> {
                         result.media_conflicts
                     );
                 }
+            }
+            if result.failures > 0 {
+                bail!("{} file(s) could not be pushed (see above)", result.failures);
             }
         }
 
